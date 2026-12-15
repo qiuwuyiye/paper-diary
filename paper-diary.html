@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-Hans">
+<html lang="zh-Hans" data-mode="static">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -33,6 +33,7 @@
     <main>
       <div class="tools"><label class="search"><span class="round-icon"><i data-icon="search"></i></span><input id="global-search" type="search" aria-label="搜索论文库" placeholder="搜索论文、作者或笔记　 /"></label><time class="date-label" id="today-label"></time></div>
       <header class="head"><div><p class="eyebrow">Paper Diary / Workspace</p><h1 id="page-title">论文阅读工作台</h1></div><button class="dark" id="add-open"><i data-icon="plus"></i>加入论文</button></header>
+      <p id="storage-status" class="info" role="status"></p>
       <p class="info" id="add-msg" role="status"></p>
       <div class="workspace">
         <section id="overview" class="overview" aria-label="全库阅读概览"></section>
@@ -55,9 +56,10 @@
     const SLOTS = [["problem", "问题", true], ["method", "方法", true], ["result", "关键结果", false], ["limit", "局限", false], ["use", "对我的用处", true]];
     const $ = id => document.getElementById(id);
     const ui = { view: "queue", selectedId: "", day: today(), status: "全部", minRating: 0, tags: [], query: "", message: "", filters: false };
-    const old = readDb();
-    let db = normalize(old);
-    if (old && old.settings) { delete db.settings; save(); }
+    const mode = document.documentElement.dataset.mode;
+    const persistent = mode !== "static";
+    let db = normalize(null), revision = null;
+    let pendingWrite = null, dirty = false, clearing = false, conflict = false;
     const guideJobs = new Map(), guideErrors = new Map(), badImages = new Set(), metadataJobs = new Map();
     const icons = {
       book:"M3 4q5-2 9 2 4-4 9-2v14q-5-2-9 2-4-4-9-2z M12 6v14",
@@ -82,7 +84,105 @@
     function pad(n){ return String(n).padStart(2,"0"); }
     function uid(){ return Math.random().toString(36).slice(2,10)+Date.now().toString(36).slice(-4); }
     function readDb(){ try { return JSON.parse(localStorage.getItem(KEY)||"null"); } catch(e){ return null; } }
-    function save(){ localStorage.setItem(KEY, JSON.stringify(db)); }
+    function storageStatus(text, error=false){
+      $("storage-status").textContent=text;
+      $("storage-status").classList.toggle("warn",error);
+    }
+    function save(clear=false){
+      if(!persistent){localStorage.setItem(KEY,JSON.stringify(db));return;}
+      if(revision===null)return;
+      dirty=true;
+      clearing ||= clear;
+      if(!pendingWrite&&!conflict)pendingWrite=flushLibrary().finally(()=>{pendingWrite=null;});
+    }
+    async function flushLibrary(){
+      storageStatus("正在保存…");
+      try{
+        // Coalesce edits made during a request; never race two snapshot writes.
+        while(dirty){
+          dirty=false;
+          const body=JSON.stringify({revision,papers:db.papers,notes:db.notes,clear:clearing});
+          const res=await fetch("/api/library",{method:"PUT",headers:{"Content-Type":"application/json"},
+            body,signal:AbortSignal.timeout(15000)});
+          const result=await res.json();
+          conflict=res.status===409;
+          if(!res.ok||result.revision!==revision+1)throw Error(result.error||"保存失败");
+          revision=result.revision;
+          if(!dirty)clearing=false;
+        }
+        storageStatus("已保存到 SQLite");
+      }catch(error){
+        dirty=true;
+        storageStatus(`改动未保存：${error.message}。请在「工具与设置」导出 JSON 备份。`,true);
+        if(!conflict)$("storage-status").append(h("button",{class:"ghost",text:"重试",onclick:()=>save()}));
+      }
+    }
+    window.addEventListener("beforeunload",e=>{
+      if(dirty||pendingWrite){e.preventDefault();e.returnValue="";}
+    });
+    function mergeLibrary(incoming){
+      const papers=[...db.papers];
+      for(const p of incoming.papers){
+        if(!p?.id||!Array.isArray(p.tags)||!Array.isArray(p.revisits))throw Error();
+        if(!papers.some(x=>x.id===p.id||samePaper(x,p)))papers.push(p);
+      }
+      const added=papers.length-db.papers.length;
+      const notes=Object.entries(incoming.notes).filter(([day])=>!Object.hasOwn(db.notes,day));
+      db.papers=papers;
+      db.notes={...Object.fromEntries(notes),...db.notes};
+      if(added||notes.length)save();
+      return added;
+    }
+    async function loadLibrary(){
+      if(!persistent){
+        db=normalize(readDb());
+        if(db.settings){delete db.settings;save();}
+        storageStatus("静态版 · 仅保存在此浏览器，未连接数据库。");
+        return;
+      }
+      storageStatus("正在读取论文库…");
+      const res=await fetch("/api/library",{cache:"no-store",signal:AbortSignal.timeout(10000)});
+      const data=await res.json();
+      if(!res.ok||!Number.isInteger(data.revision)||!Array.isArray(data.papers))throw Error();
+      db=normalize({papers:data.papers,notes:data.notes});
+      revision=data.revision;
+      storageStatus("SQLite · "+db.papers.length+" 篇论文");
+      // Only migrate the old localhost shelf once. Never upload browser data
+      // to a remote instance, or replace newer records with an old cache.
+      if(mode==="local"){
+        const legacy=readDb();
+        if(legacy&&Array.isArray(legacy.papers)&&!localStorage.getItem(KEY+":migrated")){
+          mergeLibrary(normalize(legacy));
+          await pendingWrite;
+          if(!dirty)localStorage.setItem(KEY+":migrated","1");
+        }
+      }
+    }
+    // The other copy may have changed while this tab was open. Never replace
+    // a form, a pending save, or an in-progress guide with a background read.
+    let checkingPeer=false;
+    async function refreshLibrary(){
+      const busy=()=>dirty||pendingWrite||conflict||document.hidden||guideJobs.size||
+        metadataJobs.size||document.querySelector("dialog[open]")||
+        document.activeElement?.matches("input,textarea,select");
+      if(checkingPeer||busy())return;
+      checkingPeer=true;
+      const previous=revision;
+      try{
+        const options={cache:"no-store",signal:AbortSignal.timeout(8000)};
+        const status=await fetch("/api/library/revision",options);
+        if(!status.ok||(await status.json()).revision<=previous)return;
+        const res=await fetch("/api/library",options);
+        if(!res.ok)return;
+        const data=await res.json();
+        if(busy()||revision!==previous||!Number.isInteger(data.revision)||
+            data.revision<=previous||!Array.isArray(data.papers))return;
+        db=normalize({papers:data.papers,notes:data.notes});
+        revision=data.revision;
+        storageStatus(`已读取新版论文库 · ${db.papers.length} 篇`);
+        paint();
+      }catch{}finally{checkingPeer=false;}
+    }
     function normalize(raw){
       const data = raw && Array.isArray(raw.papers) ? raw : { papers: [], notes: {} };
       data.notes = data.notes || {};
@@ -184,6 +284,7 @@
     async function resolvePaper(raw){
       const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),90000);
       try{
+        if(mode==="private")return await resolvePublicMetadata(raw,controller.signal);
         let res=null,isJson=false;
         try{
           res=await fetch("/api/resolve?url="+encodeURIComponent(raw),{signal:controller.signal});
@@ -261,8 +362,14 @@
       const figures=[{url:p.figureUrl,caption:p.figureCaption},...(p.figures||[])];
       const image=()=>{
         const fig=figures.find(f=>f?.url&&!badImages.has(f.url));if(!fig)return placeholder();
-        const img=h("img",{src:fig.url,alt:fig.caption||"论文插图",loading:"lazy",onerror:()=>{
-          badImages.add(fig.url);img.replaceWith(image());if(!figures.some(f=>f?.url&&!badImages.has(f.url)))repairMetadata(p);
+        let src=fig.url;
+        if(mode==="private"&&src.startsWith("/api/fig?")){
+          const original=safeUrl(new URL(src,location.href).searchParams.get("url"));
+          if(!original||!/^https:\/\/(?:arxiv\.org|export\.arxiv\.org|ar5iv\.labs\.arxiv\.org)\//.test(original))return placeholder();
+          src=original;
+        }
+        const img=h("img",{src,alt:fig.caption||"论文插图",loading:"lazy",referrerpolicy:"no-referrer",onerror:()=>{
+          badImages.add(fig.url);img.replaceWith(image());if(mode!=="private"&&!figures.some(f=>f?.url&&!badImages.has(f.url)))repairMetadata(p);
         }});return img;
       };
       cover.append(image());
@@ -318,7 +425,7 @@
     let account={state:"unknown"}, probe=null, waiting=null, loginTab=null, pollTimer=0, polling=false;
     function refreshGuidePane(){if($("detail").open&&ui.tab==="guide"&&selected())renderSheet();}
     async function cursorRequest(action){
-      if(!/^https?:$/.test(location.protocol))return {state:"missing"};
+      if(mode==="private"||!/^https?:$/.test(location.protocol))return {state:"missing"};
       const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),12000);
       try{
         const res=await fetch("/api/cursor/"+action,{method:"POST",headers:{"Content-Type":"application/json"},body:"{}",signal:controller.signal});
@@ -561,7 +668,7 @@
       $("bookmarklet").href=`javascript:(function(){var u=${dest}+'?add='+encodeURIComponent(location.href)+'&title='+encodeURIComponent(document.title);window.open(u,'_blank','noopener')})();`;
       $("settings").showModal();
     };
-    $("clear-demo").onclick=()=>{if(confirm("清空这台浏览器的论文、笔记和导读？")){db.papers=[];db.notes={};ui.selectedId="";ui.message="本机阅读记录已清空。";save();$("settings").close();paint();}};
+    $("clear-demo").onclick=()=>{if(confirm(persistent?"清空数据库中的全部论文、笔记和导读？启用双写后，本机和云端都会清空。":"清空这台浏览器的论文、笔记和导读？")){db.papers=[];db.notes={};ui.selectedId="";ui.message="";save(true);$("settings").close();paint();}};
     $("export-json").onclick=()=>{
       const url=URL.createObjectURL(new Blob([JSON.stringify({papers:db.papers,notes:db.notes},null,2)],{type:"application/json"}));
       h("a",{href:url,download:"paper-diary.json"}).click();setTimeout(()=>URL.revokeObjectURL(url),1000);
@@ -570,13 +677,10 @@
     $("import-file").onchange=async e=>{
       const file=e.target.files?.[0];if(!file)return;
       try{
-        const incoming=normalize(JSON.parse(await file.text()));
-        let added=0;
-        for(const p of incoming.papers){
-          if(!db.papers.some(x=>samePaper(x,p))){db.papers.push(p);added++;}
-        }
-        db.notes=Object.assign({},incoming.notes,db.notes);
-        save();ui.message=`已导入 ${added} 篇论文（当前共 ${db.papers.length} 篇）。`;$("settings").close();paint();
+        const raw=JSON.parse(await file.text());
+        if(!Array.isArray(raw?.papers))throw Error();
+        const added=mergeLibrary(normalize(raw));
+        ui.message=`已导入 ${added} 篇论文（当前共 ${db.papers.length} 篇）。`;$("settings").close();paint();
       }catch{alert("JSON 格式无效，未能导入。");}
     };
     document.addEventListener("keydown",e=>{
@@ -590,16 +694,33 @@
       if(e.key==="/"){e.preventDefault();$("global-search").focus();}
       if(ui.view==="day"&&["ArrowLeft","ArrowRight"].includes(e.key)){e.preventDefault();chooseDay(dateAt(ui.day,e.key==="ArrowLeft"?-1:1));}
     });
-    window.addEventListener("storage",e=>{if(e.key===KEY){db=normalize(readDb());paint();}});
-    const params=new URLSearchParams(location.search);
-    paint();
-    try{
-      const saved=JSON.parse(sessionStorage.getItem(WAIT_KEY)),p=saved&&db.papers.find(x=>x.id===saved.id);
-      if(p&&saved.until>Date.now()){waiting=saved;openSheet(p,"guide");followLogin();}
-      else sessionStorage.removeItem(WAIT_KEY);
-    }catch{sessionStorage.removeItem(WAIT_KEY);}
-    if(params.get("add")){history.replaceState({},"",location.pathname);queueFromUrl(params.get("add"),"从论文页书签加入",{titleHint:params.get("title")});}
-    repairLibrary();
+    window.addEventListener("storage",e=>{if(!persistent&&e.key===KEY){db=normalize(readDb());paint();}});
+    async function start(){
+      const shell=document.querySelector(".shell");
+      shell.inert=true;
+      try{await loadLibrary();}
+      catch{
+        storageStatus("论文库读取失败，编辑已暂停。请检查服务后刷新，原数据不会被空库覆盖。",true);
+        return;
+      }
+      if(db.papers.length&&!db.papers.some(p=>["queued","reading"].includes(p.status)))ui.view="all";
+      if(persistent)document.querySelector("#settings .tools-section h3").textContent="SQLite 论文库";
+      paint();
+      shell.inert=false;
+      if(persistent){
+        window.addEventListener("focus",refreshLibrary);
+        setInterval(refreshLibrary,5000);
+      }
+      const params=new URLSearchParams(location.search);
+      try{
+        const saved=JSON.parse(sessionStorage.getItem(WAIT_KEY)),p=saved&&db.papers.find(x=>x.id===saved.id);
+        if(p&&saved.until>Date.now()){waiting=saved;openSheet(p,"guide");followLogin();}
+        else sessionStorage.removeItem(WAIT_KEY);
+      }catch{}
+      if(params.get("add")){history.replaceState({},"",location.pathname);queueFromUrl(params.get("add"),"从论文页书签加入",{titleHint:params.get("title")});}
+      if(mode!=="private")repairLibrary();
+    }
+    start();
   </script>
 </body>
 </html>

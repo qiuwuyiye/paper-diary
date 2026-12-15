@@ -3,3 +3,6 @@ __pycache__/
 .DS_Store
 paper-diary-*.png
 dist/
+.data/
+*.sqlite3*
+paper-diary*.json

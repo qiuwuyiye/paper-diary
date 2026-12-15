@@ -19,11 +19,12 @@ import urllib.request
 import unicodedata
 import xml.etree.ElementTree as ET
 from xml.parsers import expat
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import paper_guide
 import github_report
+import library
 
 ROOT = Path(__file__).resolve().parent
 HOST = "127.0.0.1"
@@ -527,7 +528,7 @@ def fetch_figure(target: str) -> tuple[bytes, str]:
     return body, ctype
 
 
-class Handler(SimpleHTTPRequestHandler):
+class Handler(library.LibraryHandler):
     def guide_json(self, status, data):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
@@ -670,11 +671,6 @@ class Handler(SimpleHTTPRequestHandler):
             self.wfile.write(body)
             return
 
-        if parsed.path in ("/", "/index.html"):
-            self.path = "/paper-diary.html"
-        elif parsed.path != "/paper-diary.html":
-            self.send_error(404)
-            return
         super().do_GET()
 
     def log_message(self, fmt: str, *args) -> None:
@@ -686,9 +682,7 @@ def main() -> None:
     import os
 
     os.chdir(ROOT)
-    server = ThreadingHTTPServer((HOST, PORT), Handler)
-    print(f"Paper Diary  http://{HOST}:{PORT}")
-    server.serve_forever()
+    library.run(Handler, HOST, PORT, local_tools=True)
 
 
 if __name__ == "__main__":

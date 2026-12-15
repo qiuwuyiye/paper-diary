@@ -1,11 +1,14 @@
-"""Interaction checks in an isolated browser profile; run with Paper Diary on :8765."""
+"""Static UI checks and isolated SQLite round trips. Run from the project root."""
 import json
 import os
+import tempfile
+import threading
 import unittest
 from pathlib import Path
 from urllib.parse import quote
 
 from playwright.sync_api import sync_playwright
+from library import Library, LibraryHandler, ThreadingHTTPServer
 
 
 ROOT = "http://127.0.0.1:8765"
@@ -54,12 +57,43 @@ class ReadingDesk(unittest.TestCase):
         self.page = self.ctx.new_page()
         self.errors = []
         self.page.on("pageerror", lambda e: self.errors.append(str(e)))
+        # These fixtures exercise the localStorage/static build. Never send a
+        # synthetic reading list to a user's live database on port 8765.
+        self.page.route(ROOT + "/", lambda r: r.fulfill(path=Path(__file__).resolve().parents[1] / "paper-diary.html"))
+        self.page.route("**/api/library", lambda r: r.abort())
         self.page.goto(ROOT)
         self.page.evaluate("(db)=>localStorage.setItem('paper-diary-v1',JSON.stringify(db))",fixture())
         self.page.reload()
 
     def tearDown(self):
         self.assertEqual(self.errors,[])
+
+    def test_sqlite_across_restart_and_fresh_profiles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "test.sqlite3"
+            Library(path).save({"papers": [{"id":"a","url":"https://example.org/test",
+                               "title":"Saved paper","status":"queued"}], "notes":{}}, 0)
+            for step in range(2):
+                with ThreadingHTTPServer(("127.0.0.1",0), LibraryHandler) as server:
+                    server.library = Library(path)
+                    server.local_tools = False
+                    thread = threading.Thread(target=server.serve_forever, daemon=True)
+                    thread.start()
+                    page = self.browser.new_page()
+                    page.on("pageerror", lambda e: self.errors.append(str(e)))
+                    try:
+                        page.goto(f"http://127.0.0.1:{server.server_port}/")
+                        page.get_by_text("Saved paper", exact=True).click()
+                        if step == 0:
+                            page.locator("#summary").press_sequentially("persistent notes")
+                            page.wait_for_function("!pendingWrite && !dirty")
+                        else:
+                            self.assertEqual(page.locator("#summary").input_value(), "persistent notes")
+                            self.assertIsNone(page.evaluate("localStorage.getItem('paper-diary-v1')"))
+                    finally:
+                        page.close()
+                        server.shutdown()
+                        thread.join()
 
     def test_shelf_calendar_and_source(self):
         pg=self.page
