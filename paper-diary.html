@@ -41,7 +41,7 @@
     </main>
   </div>
   <dialog id="add-dialog" aria-labelledby="add-title"><form id="add-form"><div class="dialog-head"><h2 id="add-title">加入待读架</h2><button type="button" class="mini" data-close aria-label="关闭"><i data-icon="close"></i></button></div><label class="field"><span>论文地址、arXiv 编号或 DOI</span><input id="add-url" required autocomplete="off" placeholder="https://arxiv.org/abs/…"></label><button class="dark">加入待读</button></form></dialog>
-  <dialog id="settings" aria-labelledby="settings-title"><div class="dialog-head"><h2 id="settings-title">工具与设置</h2><button class="mini" data-close aria-label="关闭"><i data-icon="close"></i></button></div><h3>论文收藏书签</h3><p class="footnote">把下面的链接拖到书签栏。在论文页点它，即可加入待读架。</p><a id="bookmarklet">加入 Paper Diary</a><section class="tools-section"><h3>本机数据</h3><p class="footnote">备份论文、阅读笔记和导读，不含账户信息。</p><div class="row"><button id="export-json" class="ghost">导出 JSON</button><button id="clear-demo" class="ghost warn">清空记录</button></div></section></dialog>
+  <dialog id="settings" aria-labelledby="settings-title"><div class="dialog-head"><h2 id="settings-title">工具与设置</h2><button class="mini" data-close aria-label="关闭"><i data-icon="close"></i></button></div><h3>论文收藏书签</h3><p class="footnote">把下面的链接拖到书签栏。在论文页点它，即可加入待读架。</p><a id="bookmarklet">加入 Paper Diary</a><section class="tools-section"><h3>本机数据</h3><p class="footnote">备份或恢复论文、阅读笔记和导读，不含账户信息。</p><div class="row"><button id="export-json" class="ghost">导出 JSON</button><button id="import-json" class="ghost">导入 JSON</button><input id="import-file" type="file" accept="application/json,.json" hidden><button id="clear-demo" class="ghost warn">清空记录</button></div></section></dialog>
   <dialog id="detail" class="sheet" aria-labelledby="paper-name"><div class="dialog-head"><span class="eyebrow">Paper notes / 阅读手记</span><button class="mini" data-close aria-label="关闭手记"><i data-icon="close"></i></button></div><div id="sheet-body"></div></dialog>
   <script>
     const KEY = "paper-diary-v1";
@@ -154,13 +154,47 @@
 
     function blank(meta, source){ return { id: uid(), url: meta.url, pdfUrl: meta.pdfUrl||"", arxivId: meta.arxivId||arxivId(meta.url), doi: meta.doi||doiOf(meta.url), title: meta.title||meta.url, authors: meta.authors||"", year: meta.year||"", venue: meta.venue||"", abstract: meta.abstract||"", status:"queued", addedAt:new Date().toISOString(), readOn:"", source, why:"", summary:"", points:{problem:"",method:"",result:"",limit:"",use:""}, rating:0, tags:[], revisits:[], links: meta.links||[], figures: meta.figures||[], figureUrl: meta.figureUrl || (meta.figures && meta.figures[0] && meta.figures[0].url) || "", figureCaption: meta.figureCaption || (meta.figures && meta.figures[0] && meta.figures[0].caption) || "", guide:null }; }
     function stubFrom(raw, titleHint){ const id=arxivId(raw); return { partial:true, title:(titleHint||"").trim() || (id ? "arXiv:"+id : raw), url:id ? "https://arxiv.org/abs/"+id : raw, pdfUrl:id ? "https://arxiv.org/pdf/"+id : "", arxivId:id, doi:doiOf(raw), authors:"", year:"", venue:id ? "arXiv" : "", abstract:"", links:[], figures:[], figureUrl:"", figureCaption:"" }; }
+    async function resolvePublicMetadata(raw, signal){
+      const id=arxivId(raw), doi=doiOf(raw);
+      if(doi){
+        const r=await fetch("https://api.crossref.org/works/"+encodeURIComponent(doi),{signal});
+        if(r.ok){
+          const m=(await r.json())?.message||{};
+          const title=Array.isArray(m.title)?m.title[0]:"";
+          if(title){
+            const authors=(m.author||[]).map(a=>[a.given,a.family].filter(Boolean).join(" ")).filter(Boolean).join(", ");
+            const year=String(m.issued?.["date-parts"]?.[0]?.[0]||m.created?.["date-parts"]?.[0]?.[0]||"");
+            const venue=Array.isArray(m["container-title"])?m["container-title"][0]||"":"";
+            const abstract=String(m.abstract||"").replace(/<[^>]+>/g," ").replace(/\s+/g," ").trim();
+            return {title,authors,year,venue,abstract,doi,url:safeUrl(m.URL)||("https://doi.org/"+doi)};
+          }
+        }
+      }
+      if(id){
+        const r=await fetch("https://api.semanticscholar.org/graph/v1/paper/ARXIV:"+encodeURIComponent(id)+"?fields=title,authors,year,venue,abstract,externalIds",{signal});
+        if(r.ok){
+          const d=await r.json();
+          if(d?.title){
+            return {title:d.title,authors:(d.authors||[]).map(a=>a.name).filter(Boolean).join(", "),year:d.year?String(d.year):"",venue:d.venue||"arXiv",abstract:d.abstract||"",arxivId:id,doi:d.externalIds?.DOI||"",url:"https://arxiv.org/abs/"+id,pdfUrl:"https://arxiv.org/pdf/"+id};
+          }
+        }
+      }
+      throw Error("未取得论文题录");
+    }
     async function resolvePaper(raw){
       const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),90000);
       try{
-        const res=await fetch("/api/resolve?url="+encodeURIComponent(raw),{signal:controller.signal});
-        const data=await res.json();
-        if(!res.ok||!data?.title||data.ok===false)throw Error(data?.error||"未取得论文题录");
-        return data;
+        let res=null,isJson=false;
+        try{
+          res=await fetch("/api/resolve?url="+encodeURIComponent(raw),{signal:controller.signal});
+          isJson=(res.headers.get("content-type")||"").includes("application/json");
+        }catch(err){if(err?.name==="AbortError")throw err;}
+        if(res&&isJson){
+          const data=await res.json();
+          if(!res.ok||!data?.title||data.ok===false)throw Error(data?.error||"未取得论文题录");
+          return data;
+        }
+        return await resolvePublicMetadata(raw,controller.signal);
       }finally{clearTimeout(timer);}
     }
     function repairMetadata(p,added=false,titleHint=""){
@@ -531,6 +565,19 @@
     $("export-json").onclick=()=>{
       const url=URL.createObjectURL(new Blob([JSON.stringify({papers:db.papers,notes:db.notes},null,2)],{type:"application/json"}));
       h("a",{href:url,download:"paper-diary.json"}).click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+    };
+    $("import-json").onclick=()=>{$("import-file").value="";$("import-file").click();};
+    $("import-file").onchange=async e=>{
+      const file=e.target.files?.[0];if(!file)return;
+      try{
+        const incoming=normalize(JSON.parse(await file.text()));
+        let added=0;
+        for(const p of incoming.papers){
+          if(!db.papers.some(x=>samePaper(x,p))){db.papers.push(p);added++;}
+        }
+        db.notes=Object.assign({},incoming.notes,db.notes);
+        save();ui.message=`已导入 ${added} 篇论文（当前共 ${db.papers.length} 篇）。`;$("settings").close();paint();
+      }catch{alert("JSON 格式无效，未能导入。");}
     };
     document.addEventListener("keydown",e=>{
       if(e.defaultPrevented||e.metaKey||e.ctrlKey||e.altKey||e.target.matches("input,textarea,select,[contenteditable=true]"))return;
